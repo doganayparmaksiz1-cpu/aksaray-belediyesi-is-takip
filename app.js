@@ -33,7 +33,7 @@ let appState = {
   isLoggedIn: false,
   isViewOnly: false,
   activeRejiOperator: "Levent AKYAYLA",
-  adminPassword: "basin68",
+  authToken: "",
   currentFilter: {
     search: '',
     dateMode: 'all',
@@ -55,7 +55,6 @@ let appState = {
 
 // Başlangıç Verileri (Soyisimleri Büyük)
 const initialData = {
-  adminPassword: "basin68",
   departments: [
     "Hasan Hüseyin AKSAY (Müdür)",
     "Bahtiyar BAKAR (Müdür)"
@@ -205,7 +204,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   startClock();
   await loadInitialState();
   initDropdowns();
-  checkInitialLoginState();
+  await checkInitialLoginState();
   renderApp();
   if (window.lucide) lucide.createIcons();
 
@@ -241,28 +240,69 @@ function startClock() {
 }
 
 // ----------------------------------------------------
-// REJİ GİRİŞ EKRANI KONTROLLERİ (KALICI OTURUM)
+// REJİ GİRİŞ EKRANI KONTROLLERİ (GÜVENLİ & KALICI OTURUM)
 // ----------------------------------------------------
-function checkInitialLoginState() {
-  // Kalıcı oturum kontrolü: localStorage veya sessionStorage'dan oku
-  // Böylece tarayıcı kapansa veya diğer bilgisayardan girilse dahi çıkış yapılmaz!
+function getAuthHeaders(includeJson = true) {
+  const headers = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  const token = appState.authToken || localStorage.getItem('aksaray_admin_token') || sessionStorage.getItem('aksaray_admin_token') || '';
+  if (token) headers['x-admin-token'] = token;
+  return headers;
+}
+
+function forceLogoutDueToAuth(message) {
+  appState.isLoggedIn = false;
+  appState.isViewOnly = false;
+  appState.authToken = '';
+  localStorage.removeItem('aksaray_reji_auth');
+  localStorage.removeItem('aksaray_reji_user');
+  localStorage.removeItem('aksaray_admin_token');
+  sessionStorage.removeItem('aksaray_reji_auth');
+  sessionStorage.removeItem('aksaray_reji_user');
+  sessionStorage.removeItem('aksaray_admin_token');
+  if (message) alert(message);
+  showLoginScreen();
+}
+
+async function checkInitialLoginState() {
   const localAuth = localStorage.getItem('aksaray_reji_auth');
   const sessionAuth = sessionStorage.getItem('aksaray_reji_auth');
   const auth = localAuth || sessionAuth;
 
   const savedReji = localStorage.getItem('aksaray_reji_user') || sessionStorage.getItem('aksaray_reji_user');
+  const savedToken = localStorage.getItem('aksaray_admin_token') || sessionStorage.getItem('aksaray_admin_token') || '';
 
   if (auth === 'true' || auth === 'admin') {
+    if (appState.isApiMode) {
+      if (!savedToken) {
+        forceLogoutDueToAuth();
+        return;
+      }
+      try {
+        const verifyRes = await fetch('/api/admin/verify', {
+          headers: { 'x-admin-token': savedToken },
+          cache: 'no-store'
+        });
+        if (!verifyRes.ok) {
+          forceLogoutDueToAuth();
+          return;
+        }
+      } catch (err) {
+        forceLogoutDueToAuth();
+        return;
+      }
+    }
     appState.isLoggedIn = true;
     appState.isViewOnly = false;
+    appState.authToken = savedToken;
     if (savedReji) appState.activeRejiOperator = savedReji;
     showAppScreen();
   } else if (auth === 'view') {
     appState.isLoggedIn = false;
     appState.isViewOnly = true;
+    appState.authToken = '';
     showAppScreen();
   } else {
-    // İlk açılışta doğrudan Reji Giriş Ekranı gösterilir
     showLoginScreen();
   }
 }
@@ -283,6 +323,7 @@ function showAppScreen() {
   const btnNewJob = document.getElementById('btnHeaderNewJob');
   const btnAddPerson = document.getElementById('btnHeaderAddPerson');
   const btnAdmin = document.getElementById('btnHeaderAdmin');
+  const btnChangePass = document.getElementById('btnHeaderChangePass');
   const bannerViewOnly = document.getElementById('viewOnlyAlertBanner');
   const btnEmptyNewJob = document.getElementById('btnEmptyNewJob');
 
@@ -290,6 +331,7 @@ function showAppScreen() {
     if (btnNewJob) btnNewJob.classList.add('hidden');
     if (btnAddPerson) btnAddPerson.classList.add('hidden');
     if (btnAdmin) btnAdmin.classList.add('hidden');
+    if (btnChangePass) btnChangePass.classList.add('hidden');
     if (bannerViewOnly) bannerViewOnly.classList.remove('hidden');
     if (btnEmptyNewJob) btnEmptyNewJob.classList.add('hidden');
 
@@ -305,6 +347,7 @@ function showAppScreen() {
     if (btnNewJob) btnNewJob.classList.remove('hidden');
     if (btnAddPerson) btnAddPerson.classList.remove('hidden');
     if (btnAdmin) btnAdmin.classList.remove('hidden');
+    if (btnChangePass) btnChangePass.classList.remove('hidden');
     if (bannerViewOnly) bannerViewOnly.classList.add('hidden');
     if (btnEmptyNewJob) btnEmptyNewJob.classList.remove('hidden');
 
@@ -322,9 +365,6 @@ function showAppScreen() {
       }
     }
   }
-
-  const phoneBadge = document.getElementById('phoneConnectPassBadge');
-  if (phoneBadge) phoneBadge.textContent = appState.adminPassword || "basin68";
 
   if (window.lucide) lucide.createIcons();
 }
@@ -392,41 +432,42 @@ async function handleInitialRejiLogin(e) {
 
   if (!pass) return;
 
-  const normalizePass = (s) => (s || '').replace(/ı/g, 'i').replace(/İ/g, 'I').replace(/\./g, '').toLowerCase().trim();
-
   try {
+    let receivedToken = '';
     if (appState.isApiMode) {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pass })
+        body: JSON.stringify({ password: pass, operatorName: rejiName })
       });
       const data = await res.json();
-      if (!res.ok || !data.success) {
-        errorMsg.textContent = data.message || "Hatalı şifre! (Standart şifre: basin68)";
+      if (!res.ok || !data.success || !data.token) {
+        errorMsg.textContent = data.message || "Hatalı şifre! Yetkili girişi sadece Müdürler ve Reji ekibine açıktır.";
         errorMsg.classList.remove('hidden');
         return;
       }
+      receivedToken = data.token;
     } else {
-      const storedPass = localStorage.getItem('aksaray_admin_pass') || appState.adminPassword || "basin68";
-      const cleanInput = normalizePass(pass);
-      const cleanStored = normalizePass(storedPass);
-      if (cleanInput !== cleanStored && cleanInput !== "basin68") {
-        errorMsg.textContent = "Hatalı şifre! (Standart şifre: basin68)";
-        errorMsg.classList.remove('hidden');
-        return;
-      }
+      errorMsg.textContent = "Sunucu bağlantısı bulunamadı. Lütfen canlı sistem adresinden giriş yapınız.";
+      errorMsg.classList.remove('hidden');
+      return;
     }
 
     appState.isLoggedIn = true;
     appState.isViewOnly = false;
     appState.activeRejiOperator = rejiName;
+    appState.authToken = receivedToken;
 
-    // KALICI OTURUM: localStorage'a kaydedilir, tarayıcı veya bilgisayar kapansa bile ÇIKIŞ YAPILMAZ!
+    // KALICI OTURUM: Sunucudan alınan yetkili token kaydedilir
     localStorage.setItem('aksaray_reji_auth', 'true');
     localStorage.setItem('aksaray_reji_user', rejiName);
+    localStorage.setItem('aksaray_admin_token', receivedToken);
     sessionStorage.setItem('aksaray_reji_auth', 'true');
     sessionStorage.setItem('aksaray_reji_user', rejiName);
+    sessionStorage.setItem('aksaray_admin_token', receivedToken);
+
+    const passInput = document.getElementById('loginPasswordInput');
+    if (passInput) passInput.value = '';
 
     errorMsg.classList.add('hidden');
     showAppScreen();
@@ -454,10 +495,13 @@ function logoutToLoginScreen() {
   }
   appState.isLoggedIn = false;
   appState.isViewOnly = false;
+  appState.authToken = '';
   sessionStorage.removeItem('aksaray_reji_auth');
   sessionStorage.removeItem('aksaray_reji_user');
+  sessionStorage.removeItem('aksaray_admin_token');
   localStorage.removeItem('aksaray_reji_auth');
   localStorage.removeItem('aksaray_reji_user');
+  localStorage.removeItem('aksaray_admin_token');
   showLoginScreen();
 }
 
@@ -1647,7 +1691,14 @@ async function deleteJobDirect(jobId) {
   appState.jobs = appState.jobs.filter(j => j.id !== jobId);
   try {
     if (appState.isApiMode) {
-      await fetch(`/api/jobs/${jobId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/jobs/${jobId}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders(false)
+      });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen yetkili şifresi ile tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (err) {}
   await persistState();
@@ -1657,11 +1708,15 @@ async function deleteJobDirect(jobId) {
 async function syncJobCreate(job) {
   try {
     if (appState.isApiMode) {
-      await fetch('/api/jobs', {
+      const res = await fetch('/api/jobs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(job)
       });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen yetkili şifresi ile tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (e) {}
   await persistState();
@@ -1670,11 +1725,15 @@ async function syncJobCreate(job) {
 async function syncJobUpdate(job) {
   try {
     if (appState.isApiMode) {
-      await fetch(`/api/jobs/${job.id}`, {
+      const res = await fetch(`/api/jobs/${job.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(job)
       });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen yetkili şifresi ile tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (e) {}
   await persistState();
@@ -1805,6 +1864,10 @@ function renderSimpleStaffList() {
 }
 
 async function handleAddNewStaffSimple() {
+  if (appState.isViewOnly || !appState.isLoggedIn) {
+    alert("⚠️ Personel ekleme yetkisi sadece Müdürler ve Reji ekibindedir.");
+    return;
+  }
   const nameInput = document.getElementById('newStaffName');
   const name = nameInput.value.trim();
 
@@ -1826,11 +1889,15 @@ async function handleAddNewStaffSimple() {
 
   try {
     if (appState.isApiMode) {
-      await fetch('/api/staff', {
+      const res = await fetch('/api/staff', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(newStaff)
       });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (e) {}
 
@@ -1843,13 +1910,24 @@ async function handleAddNewStaffSimple() {
 }
 
 async function handleDeleteStaff(staffId) {
+  if (appState.isViewOnly || !appState.isLoggedIn) {
+    alert("⚠️ Personel silme yetkisi sadece Müdürler ve Reji ekibindedir.");
+    return;
+  }
   if (!confirm("Bu personeli listeden çıkarmak istediğinize emin misiniz?")) return;
 
   appState.staff = appState.staff.filter(s => s.id !== staffId);
 
   try {
     if (appState.isApiMode) {
-      await fetch(`/api/staff/${staffId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/staff/${staffId}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders(false)
+      });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (e) {}
 
@@ -1970,7 +2048,14 @@ async function handleDeleteStaffFromAddModal(staffId) {
 
   try {
     if (appState.isApiMode) {
-      await fetch(`/api/staff/${staffId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/staff/${staffId}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders(false)
+      });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (e) {
     console.warn("Staff delete error:", e);
@@ -2042,11 +2127,15 @@ async function handleSaveNewPersonSubmit(e) {
 
   try {
     if (appState.isApiMode) {
-      await fetch('/api/staff', {
+      const res = await fetch('/api/staff', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(newStaff)
       });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (err) {
     console.warn("API staff save error:", err);
@@ -2072,6 +2161,10 @@ async function handleSaveNewPersonSubmit(e) {
 // ÖZEL ŞİFRE DEĞİŞTİRME MODALI & FONKSİYONLARI
 // ----------------------------------------------------
 function openStandalonePasswordModal() {
+  if (appState.isViewOnly || !appState.isLoggedIn) {
+    alert("⚠️ Şifre değiştirme yetkisi sadece giriş yapmış Müdürler ve Reji ekibindedir.");
+    return;
+  }
   const modal = document.getElementById('standalonePasswordModal');
   if (!modal) return;
   document.getElementById('modalCurrentPassInput').value = '';
@@ -2094,69 +2187,6 @@ function closeStandalonePasswordModal() {
 // ----------------------------------------------------
 // ŞİFREMİ UNUTTUM & SIFIRLAMA MODALI FONKSİYONLARI
 // ----------------------------------------------------
-function handleForgotPasswordClick() {
-  const modal = document.getElementById('forgotPasswordModal');
-  if (!modal) return;
-  const msgEl = document.getElementById('forgotPassStatusMsg');
-  if (msgEl) {
-    msgEl.textContent = '';
-    msgEl.className = 'hidden text-xs font-bold p-3 rounded-xl border';
-  }
-  modal.classList.remove('hidden');
-  if (window.lucide) lucide.createIcons();
-}
-
-function closeForgotPasswordModal() {
-  const modal = document.getElementById('forgotPasswordModal');
-  if (modal) modal.classList.add('hidden');
-}
-
-function autoFillAndLoginDefault() {
-  const passInput = document.getElementById('loginPasswordInput');
-  if (passInput) passInput.value = 'basin68';
-  closeForgotPasswordModal();
-  const form = document.querySelector('#rejiLoginScreen form');
-  if (form) {
-    form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
-  }
-}
-
-async function resetPasswordToDefault() {
-  const msgEl = document.getElementById('forgotPassStatusMsg');
-  if (msgEl) {
-    msgEl.textContent = "Şifre standart 'basin68' olarak sıfırlanıyor...";
-    msgEl.className = "text-xs font-bold p-3 rounded-xl bg-blue-50 text-blue-800 border border-blue-200 block";
-  }
-
-  try {
-    if (appState.isApiMode) {
-      const res = await fetch('/api/admin/reset-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.message || 'Sıfırlama başarısız');
-      }
-    }
-    localStorage.removeItem('aksaray_admin_pass');
-    appState.adminPassword = 'basin68';
-
-    if (msgEl) {
-      msgEl.textContent = "✅ Şifre başarıyla standart 'basin68' olarak sıfırlandı! Artık 'basin68' ile giriş yapabilirsiniz.";
-      msgEl.className = "text-xs font-bold p-3 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-300 block";
-    }
-
-    const passInput = document.getElementById('loginPasswordInput');
-    if (passInput) passInput.value = 'basin68';
-  } catch (err) {
-    if (msgEl) {
-      msgEl.textContent = "❌ " + (err.message || "Sıfırlama işlemi yapılamadı");
-      msgEl.className = "text-xs font-bold p-3 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 block";
-    }
-  }
-}
-
 function togglePasswordVisibility(inputId, btnEl) {
   const input = document.getElementById(inputId);
   if (!input) return;
@@ -2197,32 +2227,30 @@ async function handleStandalonePasswordSubmit(e) {
     if (appState.isApiMode) {
       const res = await fetch('/api/admin/change-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({ currentPassword: currentPass, newPassword: newPass })
       });
       const data = await res.json();
+      if (res.status === 401 && data.error) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz. Lütfen tekrar giriş yapınız.");
+        return;
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Mevcut şifre hatalı!');
+      }
+      if (data.token) {
+        appState.authToken = data.token;
+        localStorage.setItem('aksaray_admin_token', data.token);
+        sessionStorage.setItem('aksaray_admin_token', data.token);
       }
       success = true;
       message = data.message || "Şifre başarıyla güncellendi.";
     } else {
-      const storedPass = localStorage.getItem('aksaray_admin_pass') || appState.adminPassword || "basin68";
-      if (currentPass !== storedPass && currentPass !== "basin68") {
-        throw new Error("Mevcut şifre hatalı!");
-      }
-      success = true;
-      message = "Şifre başarıyla güncellendi.";
+      throw new Error("Şifre değiştirmek için sunucu bağlantısı gereklidir.");
     }
 
     if (success) {
-      appState.adminPassword = newPass.trim();
-      localStorage.setItem('aksaray_admin_pass', newPass.trim());
-
-      const phoneBadge = document.getElementById('phoneConnectPassBadge');
-      if (phoneBadge) phoneBadge.textContent = newPass.trim();
-
-      msgEl.textContent = "✅ Şifreniz başarıyla değiştirildi! Yeni şifreniz kaydedildi ve aktif edildi.";
+      msgEl.textContent = "✅ Şifreniz başarıyla değiştirildi! Diğer cihazlarda yeni şifre istenecektir.";
       msgEl.className = "text-xs font-bold p-3 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-300 block";
 
       setTimeout(() => {
@@ -2262,30 +2290,27 @@ async function handleChangeAdminPassword(e) {
     if (appState.isApiMode) {
       const res = await fetch('/api/admin/change-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({ currentPassword: currentPass, newPassword: newPass })
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        resultMsg.textContent = data.message || "Şifre değiştirilemedi!";
+        resultMsg.textContent = data.message || data.error || "Şifre değiştirilemedi!";
         resultMsg.className = "text-xs font-bold p-2.5 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 block";
         return;
+      }
+      if (data.token) {
+        appState.authToken = data.token;
+        localStorage.setItem('aksaray_admin_token', data.token);
+        sessionStorage.setItem('aksaray_admin_token', data.token);
       }
     } else {
-      const storedPass = localStorage.getItem('aksaray_admin_pass') || appState.adminPassword || "basin68";
-      if (currentPass !== storedPass && currentPass !== "basin68") {
-        resultMsg.textContent = "Mevcut şifre hatalı!";
-        resultMsg.className = "text-xs font-bold p-2.5 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 block";
-        return;
-      }
+      resultMsg.textContent = "Şifre değiştirmek için sunucu bağlantısı gereklidir.";
+      resultMsg.className = "text-xs font-bold p-2.5 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 block";
+      return;
     }
 
-    appState.adminPassword = newPass.trim();
-    localStorage.setItem('aksaray_admin_pass', newPass.trim());
-    const phoneBadge = document.getElementById('phoneConnectPassBadge');
-    if (phoneBadge) phoneBadge.textContent = newPass.trim();
-
-    resultMsg.textContent = "✅ Şifre başarıyla güncellendi!";
+    resultMsg.textContent = "✅ Şifre başarıyla güncellendi! Diğer cihazlarda yeni şifre istenecektir.";
     resultMsg.className = "text-xs font-bold p-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 block";
     document.getElementById('currentPassInput').value = '';
     document.getElementById('newPassInput').value = '';
@@ -2397,11 +2422,15 @@ async function saveDailyReportManual() {
 
   try {
     if (appState.isApiMode) {
-      await fetch('/api/reports', {
+      const res = await fetch('/api/reports', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(reportPayload)
       });
+      if (res.status === 401) {
+        forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen tekrar giriş yapınız.");
+        return;
+      }
     }
   } catch (e) {}
 
@@ -2629,10 +2658,10 @@ async function printOfficialReport() {
   };
 
   try {
-    if (appState.isApiMode) {
+    if (appState.isApiMode && !appState.isViewOnly && appState.isLoggedIn) {
       fetch('/api/reports', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(appState.reports[date])
       }).catch(() => {});
     }
@@ -2806,6 +2835,10 @@ function downloadJsonBackup() {
 }
 
 function restoreJsonBackup() {
+  if (appState.isViewOnly || !appState.isLoggedIn) {
+    alert("⚠️ Yedek yükleme yetkisi sadece Müdürler ve Reji ekibindedir.");
+    return;
+  }
   const fileInput = document.getElementById('backupFileInput');
   if (!fileInput.files || fileInput.files.length === 0) {
     alert("Lütfen bir .json dosyası seçiniz.");
@@ -2825,11 +2858,15 @@ function restoreJsonBackup() {
       await persistState();
 
       if (appState.isApiMode) {
-        await fetch('/api/backup/restore', {
+        const res = await fetch('/api/backup/restore', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders(true),
           body: JSON.stringify(data)
         });
+        if (res.status === 401) {
+          forceLogoutDueToAuth("⚠️ Oturumunuz geçersiz veya şifre değiştirildi. Lütfen tekrar giriş yapınız.");
+          return;
+        }
       }
 
       alert("✅ Yedek geri yüklendi!");

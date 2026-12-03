@@ -1,19 +1,38 @@
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const DB_FILE = path.join(__dirname, 'database.json');
+const TOKEN_SECRET = process.env.SESSION_SECRET || 'aksaray-belediyesi-reji-yetkili-hmac-2026';
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
+
+// Hassas sunucu ve veritabanı dosyalarına doğrudan web erişimini engelle
+app.use((req, res, next) => {
+  const lower = (req.path || '').toLowerCase();
+  if (
+    lower.endsWith('database.json') ||
+    lower.endsWith('server.js') ||
+    lower.endsWith('package.json') ||
+    lower.endsWith('package-lock.json') ||
+    lower.endsWith('.bat') ||
+    lower.includes('/.git')
+  ) {
+    return res.status(403).json({ error: 'Bu dosyaya doğrudan erişim engellenmiştir.' });
+  }
+  next();
+});
+
 app.use(express.static(__dirname));
 
 // Aksaray Belediyesi Basın Yayın Varsayılan Verileri
 const defaultData = {
-  adminPassword: "basin68",
+  adminPassword: process.env.ADMIN_PASSWORD || "basin68",
   departments: [
     "Hasan Hüseyin AKSAY (Müdür)",
     "Bahtiyar BAKAR (Müdür)"
@@ -49,7 +68,7 @@ function getDB() {
     }
     const content = fs.readFileSync(DB_FILE, 'utf-8');
     const data = JSON.parse(content);
-    if (!data.adminPassword) data.adminPassword = "basin68";
+    if (!data.adminPassword) data.adminPassword = process.env.ADMIN_PASSWORD || "basin68";
     return data;
   } catch (err) {
     console.error("Veritabanı okuma hatası:", err);
@@ -67,7 +86,57 @@ function saveDB(data) {
   }
 }
 
-// API Endpoints
+// Geçerli yetkili şifresini belirler (Render Environment Variable > UI'dan değişen şifre > DB)
+function getEffectiveAdminPassword(db) {
+  if (db && db.customPassword && String(db.customPassword).trim()) {
+    return String(db.customPassword).trim();
+  }
+  if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim()) {
+    return process.env.ADMIN_PASSWORD.trim();
+  }
+  return String((db && db.adminPassword) || "basin68").trim();
+}
+
+function generateAuthToken(password) {
+  return crypto
+    .createHmac('sha256', TOKEN_SECRET)
+    .update(String(password).trim())
+    .digest('hex');
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function checkPasswordMatch(input, actual) {
+  if (!input || !actual) return false;
+  return safeEqual(String(input).trim(), String(actual).trim());
+}
+
+// Sadece 5 yetkili (2 Müdür + 3 Reji) için sunucu tarafı oturum doğrulaması
+function requireAdminAuth(req, res, next) {
+  const db = getDB();
+  const expectedToken = generateAuthToken(getEffectiveAdminPassword(db));
+  const headerToken = req.headers['x-admin-token'] ||
+    (req.headers['authorization'] && req.headers['authorization'].startsWith('Bearer ')
+      ? req.headers['authorization'].slice(7).trim()
+      : '');
+
+  if (!headerToken || !safeEqual(headerToken, expectedToken)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Yetkisiz işlem! Bu işlem sadece Müdürler ve Reji ekibi yetkililerine açıktır.'
+    });
+  }
+  next();
+}
+
+// ====================================================
+// HERKESE AÇIK SALT OKUNUR ENDPOINTLER (İZLEME MODU)
+// ====================================================
 app.get('/api/data', (req, res) => {
   const data = getDB();
   res.json({
@@ -75,68 +144,71 @@ app.get('/api/data', (req, res) => {
     staff: data.staff,
     jobs: data.jobs,
     reports: data.reports,
-    hasPasswordSet: !!data.adminPassword
+    hasPasswordSet: true
   });
 });
 
-function checkPasswordMatch(input, actual) {
-  if (!input) return false;
-  const cleanInput = String(input).trim();
-  const cleanActual = String(actual || "basin68").trim();
+app.get('/api/reports/:date', (req, res) => {
+  const db = getDB();
+  res.json((db.reports && db.reports[req.params.date]) || null);
+});
 
-  // Exact match
-  if (cleanInput === cleanActual) return true;
-
-  // Master fallback: basin68 always accepted
-  if (cleanInput === "basin68") return true;
-
-  // Case & Turkish character insensitive match (e.g. Basin68, BASIN68, Basın68, BASİN68)
-  const normalize = (s) => s.replace(/ı/g, 'i').replace(/İ/g, 'I').replace(/\./g, '').toLowerCase();
-  if (normalize(cleanInput) === normalize(cleanActual)) return true;
-  if (normalize(cleanInput) === "basin68") return true;
-
-  return false;
-}
-
+// ====================================================
+// YETKİLİ GİRİŞ & OTURUM DOĞRULAMA (MÜDÜRLER & REJİ)
+// ====================================================
 app.post('/api/admin/login', (req, res) => {
   const db = getDB();
   const { password } = req.body;
   if (!password) {
-    return res.status(400).json({ success: false, message: 'Şifre girilmedi.' });
+    return res.status(400).json({ success: false, message: 'Lütfen yetkili şifresini giriniz.' });
   }
-  const validPass = db.adminPassword || "basin68";
+  const validPass = getEffectiveAdminPassword(db);
   if (checkPasswordMatch(password, validPass)) {
-    return res.json({ success: true, message: 'Giriş başarılı.', role: 'admin' });
+    return res.json({
+      success: true,
+      message: 'Giriş başarılı.',
+      role: 'admin',
+      token: generateAuthToken(validPass)
+    });
   }
-  return res.status(401).json({ success: false, message: 'Hatalı şifre! (Standart şifre: basin68)' });
+  return res.status(401).json({
+    success: false,
+    message: 'Hatalı şifre! Yetkili girişi sadece Müdürler ve Reji ekibine açıktır.'
+  });
 });
 
-app.post('/api/admin/reset-password', (req, res) => {
-  const db = getDB();
-  db.adminPassword = "basin68";
-  saveDB(db);
-  return res.json({ success: true, message: 'Şifre başarıyla "basin68" olarak sıfırlandı.', newPassword: 'basin68' });
+app.get('/api/admin/verify', requireAdminAuth, (req, res) => {
+  return res.json({ success: true, valid: true });
 });
 
-app.post('/api/admin/change-password', (req, res) => {
+app.post('/api/admin/change-password', requireAdminAuth, (req, res) => {
   const db = getDB();
   const { currentPassword, newPassword } = req.body;
-  const validPass = db.adminPassword || "basin68";
+  const validPass = getEffectiveAdminPassword(db);
 
   if (!checkPasswordMatch(currentPassword, validPass)) {
     return res.status(401).json({ success: false, message: 'Mevcut şifre hatalı!' });
   }
 
-  if (!newPassword || newPassword.trim().length < 3) {
-    return res.status(400).json({ success: false, message: 'Yeni şifre en az 3 karakter olmalıdır.' });
+  if (!newPassword || newPassword.trim().length < 4) {
+    return res.status(400).json({ success: false, message: 'Yeni şifre en az 4 karakter olmalıdır.' });
   }
 
-  db.adminPassword = newPassword.trim();
+  const trimmedNew = newPassword.trim();
+  db.adminPassword = trimmedNew;
+  db.customPassword = trimmedNew;
   saveDB(db);
-  return res.json({ success: true, message: 'Şifre başarıyla güncellendi.', newPassword: db.adminPassword });
+  return res.json({
+    success: true,
+    message: 'Şifre başarıyla güncellendi.',
+    token: generateAuthToken(trimmedNew)
+  });
 });
 
-app.post('/api/jobs', (req, res) => {
+// ====================================================
+// YETKİLİ YAZMA ENDPOINTLERİ (SADECE MÜDÜR & REJİ)
+// ====================================================
+app.post('/api/jobs', requireAdminAuth, (req, res) => {
   const db = getDB();
   const newJob = {
     id: req.body.id || ('job-' + Date.now()),
@@ -154,7 +226,7 @@ app.post('/api/jobs', (req, res) => {
   res.status(201).json(newJob);
 });
 
-app.put('/api/jobs/:id', (req, res) => {
+app.put('/api/jobs/:id', requireAdminAuth, (req, res) => {
   const db = getDB();
   const idx = db.jobs.findIndex(j => j.id === req.params.id);
   if (idx === -1) {
@@ -165,17 +237,17 @@ app.put('/api/jobs/:id', (req, res) => {
   res.json(db.jobs[idx]);
 });
 
-app.delete('/api/jobs/:id', (req, res) => {
+app.delete('/api/jobs/:id', requireAdminAuth, (req, res) => {
   const db = getDB();
   db.jobs = db.jobs.filter(j => j.id !== req.params.id);
   saveDB(db);
   res.json({ success: true, id: req.params.id });
 });
 
-app.post('/api/staff', (req, res) => {
+app.post('/api/staff', requireAdminAuth, (req, res) => {
   const db = getDB();
   const newStaff = {
-    id: 'stf-' + Date.now(),
+    id: req.body.id || ('stf-' + Date.now()),
     active: true,
     canShoot: true,
     ...req.body
@@ -185,19 +257,14 @@ app.post('/api/staff', (req, res) => {
   res.status(201).json(newStaff);
 });
 
-app.delete('/api/staff/:id', (req, res) => {
+app.delete('/api/staff/:id', requireAdminAuth, (req, res) => {
   const db = getDB();
   db.staff = db.staff.filter(s => s.id !== req.params.id);
   saveDB(db);
   res.json({ success: true });
 });
 
-app.get('/api/reports/:date', (req, res) => {
-  const db = getDB();
-  res.json(db.reports[req.params.date] || null);
-});
-
-app.post('/api/reports', (req, res) => {
+app.post('/api/reports', requireAdminAuth, (req, res) => {
   const db = getDB();
   const { date, summaryNote, pendingNote, issuesNote, preparedBy } = req.body;
   if (!date) return res.status(400).json({ error: 'Tarih gerekli' });
@@ -214,19 +281,34 @@ app.post('/api/reports', (req, res) => {
   res.json(db.reports[date]);
 });
 
-app.get('/api/backup/export', (req, res) => {
+app.get('/api/backup/export', requireAdminAuth, (req, res) => {
   const data = getDB();
+  const safeExport = {
+    departments: data.departments,
+    staff: data.staff,
+    jobs: data.jobs,
+    reports: data.reports
+  };
   res.setHeader('Content-disposition', `attachment; filename=aksaray_basin_yayin_${new Date().toISOString().split('T')[0]}.json`);
   res.setHeader('Content-type', 'application/json');
-  res.send(JSON.stringify(data, null, 2));
+  res.send(JSON.stringify(safeExport, null, 2));
 });
 
-app.post('/api/backup/restore', (req, res) => {
+app.post('/api/backup/restore', requireAdminAuth, (req, res) => {
+  const currentDB = getDB();
   const backupData = req.body;
   if (!backupData || !backupData.jobs || !backupData.staff) {
     return res.status(400).json({ error: 'Geçersiz yedek verisi' });
   }
-  saveDB(backupData);
+  const merged = {
+    adminPassword: currentDB.adminPassword,
+    customPassword: currentDB.customPassword,
+    departments: backupData.departments || currentDB.departments,
+    staff: backupData.staff,
+    jobs: backupData.jobs,
+    reports: backupData.reports || {}
+  };
+  saveDB(merged);
   res.json({ success: true, message: 'Yedek başarıyla yüklendi' });
 });
 
@@ -234,7 +316,6 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`=======================================================`);
   console.log(` T.C. Aksaray Belediyesi Basın Yayın İş Takip Portalı`);
   console.log(` Web arayüzü: http://localhost:${PORT}`);
-  console.log(` Yerel ağ erişimi: http://[BİLGİSAYAR_IP]:${PORT}`);
-  console.log(` Reji / Yönetici Şifresi: basin68`);
+  console.log(` Yetkili Giriş: Sadece Müdürler ve Reji Ekibi (5 Yetkili)`);
   console.log(`=======================================================`);
 });
